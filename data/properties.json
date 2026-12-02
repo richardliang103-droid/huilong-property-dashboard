@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-03T02:03:36.196965",
+  "generated_at": "2026-12-03T06:04:07.664833",
   "source": "本機迴龍物件追蹤.xlsx",
   "active": [
     {
@@ -744,7 +744,7 @@
       "地圖連結": "https://www.google.com/maps/search/%E6%8D%B7%E9%81%8B%E8%87%BB%E5%A2%83",
       "標題": "50.捷運臻境3房+車",
       "首次出現": "2026-10-25",
-      "最後更新": "2026-12-02",
+      "最後更新": "2026-12-03",
       "上架次數": 1,
       "重新上架日期": null,
       "備註": null,
@@ -754,7 +754,7 @@
           "物件編號": "OS217041",
           "連結": "https://www.hbhousing.com.tw/detail?sn=OS217041",
           "首次確認": "2026-10-25",
-          "最後確認": "2026-12-02",
+          "最後確認": "2026-12-03",
           "狀態": "架上"
         }
       ],
@@ -1157,7 +1157,7 @@
       "地圖連結": "https://www.google.com/maps/search/%E6%96%B0%E8%8E%8A%E8%88%88%E5%AF%8C%E7%99%BC%E6%8D%B7%E4%BB%95%E5%A0%A1",
       "標題": "新莊興富發捷仕堡2房+坡平車位",
       "首次出現": "2026-10-25",
-      "最後更新": "2026-12-01",
+      "最後更新": "2026-12-03",
       "上架次數": 1,
       "重新上架日期": null,
       "備註": null,
@@ -1167,7 +1167,7 @@
           "物件編號": "OS235631",
           "連結": "https://www.hbhousing.com.tw/detail?sn=OS235631",
           "首次確認": "2026-10-25",
-          "最後確認": "2026-12-01",
+          "最後確認": "2026-12-03",
           "狀態": "架上"
         },
         {
@@ -1175,7 +1175,7 @@
           "物件編號": "TS148676",
           "連結": "https://www.hbhousing.com.tw/detail?sn=TS148676",
           "首次確認": "2026-10-25",
-          "最後確認": "2026-12-01",
+          "最後確認": "2026-12-03",
           "狀態": "架上"
         }
       ],
@@ -2627,7 +2627,7 @@
     }
   ],
   "source_health": {
-    "checked_at": "2026-12-03T02:03:35+08:00",
+    "checked_at": "2026-12-03T06:04:07+08:00",
     "removal_allowed": true,
     "sources": {
       "sinyi": {
@@ -2650,9 +2650,9 @@
       },
       "hbh": {
         "name": "住商不動產",
-        "complete": false,
-        "collected": 0,
-        "error": "Locator.click: Element is outside of the viewport\nCall log:\n  - waiting for locator(\"button:visible\").filter(has_text=re.compile(r\"^11$\")).first\n    - locator r"
+        "complete": true,
+        "collected": 120,
+        "error": ""
       },
       "utrust": {
         "name": "有巢氏房屋",
