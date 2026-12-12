@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-13T02:03:51.001191",
+  "generated_at": "2026-12-13T06:04:04.570485",
   "source": "本機迴龍物件追蹤.xlsx",
   "active": [
     {
@@ -1202,7 +1202,7 @@
       "地圖連結": "https://www.google.com/maps/search/%E6%96%B0%E8%8E%8A%E8%88%88%E5%AF%8C%E7%99%BC%E6%8D%B7%E4%BB%95%E5%A0%A1",
       "標題": "新莊興富發捷仕堡３改２房２衛車",
       "首次出現": "2026-10-25",
-      "最後更新": "2026-12-12",
+      "最後更新": "2026-12-13",
       "上架次數": 1,
       "重新上架日期": null,
       "備註": null,
@@ -1212,7 +1212,7 @@
           "物件編號": "TS148676",
           "連結": "https://www.hbhousing.com.tw/detail?sn=TS148676",
           "首次確認": "2026-10-25",
-          "最後確認": "2026-12-12",
+          "最後確認": "2026-12-13",
           "狀態": "架上"
         },
         {
@@ -1220,7 +1220,7 @@
           "物件編號": "OS235631",
           "連結": "https://www.hbhousing.com.tw/detail?sn=OS235631",
           "首次確認": "2026-10-25",
-          "最後確認": "2026-12-12",
+          "最後確認": "2026-12-13",
           "狀態": "架上"
         }
       ],
@@ -2672,7 +2672,7 @@
     }
   ],
   "source_health": {
-    "checked_at": "2026-12-13T02:03:50+08:00",
+    "checked_at": "2026-12-13T06:04:04+08:00",
     "removal_allowed": true,
     "sources": {
       "sinyi": {
@@ -2684,7 +2684,7 @@
       "yungching": {
         "name": "永慶房屋",
         "complete": true,
-        "collected": 62,
+        "collected": 61,
         "error": ""
       },
       "twhg": {
@@ -2695,8 +2695,8 @@
       },
       "hbh": {
         "name": "住商不動產",
-        "complete": false,
-        "collected": 8,
+        "complete": true,
+        "collected": 108,
         "error": ""
       },
       "utrust": {
