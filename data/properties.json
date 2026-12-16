@@ -1,5 +1,5 @@
 {
-  "generated_at": "2026-12-17T02:03:29.649970",
+  "generated_at": "2026-12-17T06:03:25.920481",
   "source": "本機迴龍物件追蹤.xlsx",
   "active": [
     {
@@ -2762,13 +2762,13 @@
     }
   ],
   "source_health": {
-    "checked_at": "2026-12-17T02:03:29+08:00",
+    "checked_at": "2026-12-17T06:03:25+08:00",
     "removal_allowed": true,
     "sources": {
       "sinyi": {
         "name": "信義房屋",
         "complete": true,
-        "collected": 215,
+        "collected": 214,
         "error": ""
       },
       "yungching": {
@@ -2785,8 +2785,8 @@
       },
       "hbh": {
         "name": "住商不動產",
-        "complete": false,
-        "collected": 54,
+        "complete": true,
+        "collected": 135,
         "error": ""
       },
       "utrust": {
