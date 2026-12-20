@@ -1,13 +1,16 @@
+import errno
 import json
 import os
 import re
-import signal
 import sys
+import time
 import threading
+import unicodedata
 from datetime import datetime
 from itertools import combinations
 from pathlib import Path
-from urllib.parse import urlparse
+from typing import Any
+from urllib.parse import parse_qsl, urlparse
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
 
@@ -22,24 +25,39 @@ STATUS_SOURCE = Path(os.getenv(
     Path.home() / '.hermes/profiles/argus/data/huilong_watch_status.json'
 ))
 DEST = Path(os.getenv("HUILONG_DEST", ROOT / 'data/properties.json'))
+MIN_FLOOR = int(os.getenv('HUILONG_MIN_FLOOR', '6'))
 
 def clean(value):
     return value.isoformat() if hasattr(value, 'isoformat') else value
 
-def _open_workbook_with_timeout(path, timeout=90):
-    if threading.current_thread() is threading.main_thread():
-        def _handle_timeout(signum, frame):
-            raise TimeoutError(f"Loading workbook timed out after {timeout} seconds: {path}")
+def _run_with_timeout(fn, timeout, label) -> Any:
+    """在 daemon thread 內執行 fn，最多等 timeout 秒。
 
-        old_handler = signal.signal(signal.SIGALRM, _handle_timeout)
-        signal.setitimer(signal.ITIMER_REAL, timeout)
+    macOS FileProvider 卡在核心層時 SIGALRM 無法中斷 open/read，
+    用執行緒等待才不會把整個排程鎖死。
+    """
+    result = {}
+
+    def _target():
         try:
-            return load_workbook(path, data_only=True)
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            signal.signal(signal.SIGALRM, old_handler)
-    else:
-        return load_workbook(path, data_only=True)
+            result["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - 由呼叫端轉譯
+            result["error"] = exc
+
+    t = threading.Thread(target=_target, daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        raise TimeoutError(f"{label} timed out after {timeout}s")
+    if "error" in result:
+        raise result["error"]
+    return result.get("value")
+
+
+def _open_workbook_with_timeout(path, timeout=90):
+    return _run_with_timeout(
+        lambda: load_workbook(path, data_only=True), timeout, f"Loading workbook ({path})"
+    )
 
 def read_sheet(ws):
     headers = [cell.value for cell in ws[1]]
@@ -51,38 +69,157 @@ def read_sheet(ws):
     return rows
 
 
-def attach_source_details(rows, source_rows):
-    """Attach one-to-many Excel source rows before dashboard deduplication."""
+def listing_key(url):
+    """Ignore transport, fragments and tracking, but preserve identity parameters."""
+    try:
+        parsed = urlparse(str(url or '').strip())
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+            return None
+        query = tuple(sorted((k.lower(), v) for k, v in parse_qsl(parsed.query)
+                             if not k.lower().startswith('utm_') and k.lower() not in ('gclid', 'fbclid')))
+        return parsed.netloc.lower(), parsed.path.rstrip('/'), query
+    except ValueError:
+        return None
+
+
+# Manually verified on the original public listings, never by community fingerprint.
+VERIFIED_FLOORS = {
+    ('buy.yungching.com.tw', '/house/7198387', ()): '2/28',
+    ('buy.yungching.com.tw', '/house/7555335', ()): '26/28',
+}
+
+
+def floor_key(value):
+    """Return an unambiguous floor and optional building height, or None."""
+    floor = unicodedata.normalize('NFKC', str(value if value is not None else ''))
+    match = re.fullmatch(r'\s*(\d+)\s*(?:[Ff樓層])?\s*(?:/\s*(\d+)\s*(?:[Ff樓層])?)?\s*', floor)
+    if not match:
+        return None
+    actual = int(match[1])
+    total = int(match[2]) if match[2] else None
+    if actual < 1 or (total is not None and total < actual):
+        return None
+    return actual, total
+
+
+def fingerprint_floor(fingerprint):
+    """Floor encoded in a crawler fingerprint such as ``community:社區|14/28|3f2h2w``.
+
+    A blank floor segment means the fingerprint cannot tell two floors apart,
+    so it must never be used to link another broker's ad to a card.
+    """
+    parts = str(fingerprint or '').rsplit('|', 2)
+    return floor_key(parts[1]) if len(parts) == 3 else None
+
+
+def record_identity(record):
+    """Stable key for de-duplicating source records without a URL."""
+    return listing_key(record.get('連結')) or (record.get('網站'), record.get('物件編號') or '')
+
+
+def prune_source_records(records):
+    """Drop URL-less duplicates and placeholders shadowed by a linked record."""
+    linked_sites = {record['網站'] for record in records if record.get('連結')}
+    kept = [record for record in records if record.get('連結')]
+    best_unlinked = {}
+
+    def rank(record):
+        return (bool(record.get('物件編號')),
+                record.get('狀態') in ('架上', '已下架'),
+                str(record.get('最後確認') or ''))
+
+    for record in records:
+        if record.get('連結') or record['網站'] in linked_sites:
+            continue
+        current = best_unlinked.get(record['網站'])
+        if current is None or rank(record) > rank(current):
+            best_unlinked[record['網站']] = record
+    return kept + list(best_unlinked.values())
+
+
+def restore_verified_floors(rows):
+    for row in rows:
+        key = listing_key(row.get('來源連結'))
+        verified = VERIFIED_FLOORS.get(key)
+        if verified and not floor_key(row.get('樓層')):
+            row['樓層'] = verified
+    return rows
+
+
+def attach_source_details(rows, source_rows, *, active):
+    """Attach source metadata from 來源明細 without guessing.
+
+    A row's own listing URL always gets its record back, with the status as
+    recorded (never assumed).  Other ads in the same home are attached only
+    through a crawler fingerprint that names a floor, so an ambiguous
+    fingerprint like ``community:興富發捷仕堡||2f2h1w`` (blank floor) cannot
+    hang a 2F listing on a 26F card.
+    """
+    by_listing = {}
     by_fingerprint = {}
     for source in source_rows:
+        url = source.get('來源連結')
+        key = listing_key(url)
         fingerprint = str(source.get('物件指紋') or '')
-        if not fingerprint:
+        if key is None and not fingerprint:
             continue
         record = {
-            '網站': source.get('來源網站') or '未知來源',
+            '網站': source_name_from_url(url) or source.get('來源網站') or '未知來源',
             '物件編號': source.get('來源物件編號') or '',
-            '連結': source.get('來源連結') or None,
+            '連結': url or None,
             '首次確認': source.get('首次確認') or None,
             '最後確認': source.get('最後確認') or None,
             '狀態': source.get('狀態') or None,
         }
-        bucket = by_fingerprint.setdefault(fingerprint, [])
-        key = (record['網站'], record['連結'])
-        existing = next((i for i, item in enumerate(bucket)
-                         if (item.get('網站'), item.get('連結')) == key), None)
-        if existing is None:
-            bucket.append(record)
-            continue
-        # 同一來源 URL 可能同時留有「架上」與舊「已下架」列；保留架上，
-        # 其次保留最後確認較新的那一列，避免 Dashboard 出現重複死連結。
-        rank = lambda item: (item.get('狀態') != '已下架',
-                             str(item.get('最後確認') or ''))
-        if rank(record) > rank(bucket[existing]):
-            bucket[existing] = record
+        if key is not None:
+            by_listing.setdefault(key, []).append(record)
+        # A URL claims which ad it is; only a floor-bearing fingerprint may
+        # vouch for another URL.  URL-less records carry no link, so they can
+        # still be labelled (「網址未保存」) from the fingerprint alone.
+        if fingerprint and (key is None or fingerprint_floor(fingerprint)):
+            by_fingerprint.setdefault(fingerprint, []).append(record)
+
+    preferred = '架上' if active else '已下架'
     for row in rows:
-        sources = by_fingerprint.get(str(row.get('指紋') or ''))
-        if sources:
-            row['來源物件'] = sources
+        key = listing_key(row.get('來源連結'))
+        row_names = set(source_names(row))
+        records = []
+        exact = by_listing.get(key, [])
+        if exact:
+            # 同一 URL 可能同時留有「架上」與「已下架」列；優先取符合本表的狀態。
+            records.append(max(exact, key=lambda r: (r['狀態'] == preferred,
+                                                     str(r['最後確認'] or ''))))
+        elif key is not None or row_names:
+            # 來源明細 沒有這筆時，卡片自己的來源連結與自報仲介仍要保留，不猜測網址。
+            records.extend(listing_sources(row))
+        fingerprint = str(row.get('指紋') or '')
+        if fingerprint:
+            has_floor = fingerprint_floor(fingerprint) is not None
+            seen = {record_identity(record) for record in records}
+            extras = {}
+            # 先處理有網址的紀錄，再處理「網址未保存」；後者只補同一列自報的仲介。
+            for record in sorted(by_fingerprint.get(fingerprint, []),
+                                 key=lambda r: r.get('連結') is None):
+                if record['狀態'] != preferred:
+                    continue
+                if record['連結'] is None:
+                    if record['網站'] not in row_names:
+                        continue
+                elif not has_floor:
+                    continue
+                ident = record_identity(record)
+                if ident in seen:
+                    continue
+                current = extras.get(ident)
+                if current is None or str(record['最後確認'] or '') > str(current['最後確認'] or ''):
+                    extras[ident] = record
+            records.extend(extras.values())
+        if records:
+            records = prune_source_records(records)
+            row['來源物件'] = records
+            row['來源網站'] = '/'.join(dict.fromkeys(record['網站'] for record in records))
+        else:
+            row['來源物件'] = listing_sources(row)
     return rows
 
 
@@ -129,16 +266,17 @@ def source_names(item):
 
 
 def source_name_from_url(url):
-    host = urlparse(str(url or '')).netloc.lower()
-    if 'sinyi.com.tw' in host:
+    key = listing_key(url)
+    host = key[0] if key else ''
+    if host == 'sinyi.com.tw' or host.endswith('.sinyi.com.tw'):
         return '信義房屋'
-    if 'yungching.com.tw' in host:
+    if host == 'yungching.com.tw' or host.endswith('.yungching.com.tw'):
         return '永慶房屋'
-    if 'hbhousing.com.tw' in host:
+    if host == 'hbhousing.com.tw' or host.endswith('.hbhousing.com.tw'):
         return '住商不動產'
-    if 'twhg.com.tw' in host:
+    if host == 'twhg.com.tw' or host.endswith('.twhg.com.tw'):
         return '台灣房屋'
-    if 'u-trust.com.tw' in host:
+    if host == 'u-trust.com.tw' or host.endswith('.u-trust.com.tw'):
         return '有巢氏房屋'
     return None
 
@@ -180,6 +318,24 @@ def source_quality(item):
     return score + (2 if known_community(item) else 0)
 
 
+def structural_match(left, right):
+    """Evidence that must agree even if an anchor supplies a community hint."""
+    left_floor, right_floor = floor_key(left.get('樓層')), floor_key(right.get('樓層'))
+    if left_floor is None or right_floor is None or left_floor[0] != right_floor[0]:
+        return False
+    if left_floor[1] is not None and right_floor[1] is not None and left_floor[1] != right_floor[1]:
+        return False
+    left_area, right_area = number(left.get('建坪')), number(right.get('建坪'))
+    if not (left_area and right_area and left_area > 0 and right_area > 0 and close(left_area, right_area)):
+        return False
+    for field in AREA_FIELDS:
+        lv, rv = number(left.get(field)), number(right.get(field))
+        if lv is not None and rv is not None and lv > 0 and rv > 0 and not close(lv, rv):
+            return False
+    a, b = known_community(left), known_community(right)
+    return not (a and b and a != b)
+
+
 def comparison(left, right):
     """Return high-confidence same-home evidence, or ``None``.
 
@@ -188,9 +344,7 @@ def comparison(left, right):
     registered-area components or matching address/price/age.  This catches
     cross-broker duplicates while keeping lookalikes out of the dashboard.
     """
-    if normalized_text(left.get('樓層')) != normalized_text(right.get('樓層')):
-        return None
-    if not close(left.get('建坪'), right.get('建坪'), 0.1):
+    if not structural_match(left, right):
         return None
 
     left_community, right_community = known_community(left), known_community(right)
@@ -208,7 +362,8 @@ def comparison(left, right):
     component_matches = 0
     for field in AREA_FIELDS:
         # Zero often means the source did not publish the field, not 0 坪.
-        if number(left.get(field)) and number(right.get(field)) and close(left.get(field), right.get(field), 0.1):
+        lv, rv = number(left.get(field)), number(right.get(field))
+        if lv is not None and rv is not None and lv > 0 and rv > 0 and close(lv, rv, 0.1):
             component_matches += 1
             score += 5
             reasons.append(f'{field}一致')
@@ -241,19 +396,20 @@ def deduplicate_active(rows):
         if result:
             comparisons_map[(left_index, right_index)] = result
 
-    # Complete-link grouping prevents a weak A~B~C chain from merging A and C.
-    # A single well-described record may additionally act as an anchor for
-    # sparse broker records, but only when it independently matches every
-    # member of the proposed group.
+    # An anchor can supply the missing community evidence, but it can never
+    # override a floor, building height or recorded-area conflict in any pair.
     groups = [{index} for index in range(len(rows))]
     for (left_index, right_index), _ in sorted(comparisons_map.items(), key=lambda item: item[1]['score'], reverse=True):
         left_group = next(group for group in groups if left_index in group)
         right_group = next(group for group in groups if right_index in group)
         if left_group is right_group:
             continue
-        proposed = left_group | right_group
         complete_link = all(comparisons_map.get(tuple(sorted((left, right)))) for left in left_group for right in right_group)
-        anchored = any(
+        proposed = left_group | right_group
+        anchored = all(
+            structural_match(rows[left], rows[right])
+            for left, right in combinations(proposed, 2)
+        ) and any(
             source_quality(rows[anchor]) >= 7 and all(
                 anchor == other or comparisons_map.get(tuple(sorted((anchor, other))))
                 for other in proposed
@@ -287,7 +443,16 @@ def deduplicate_active(rows):
                 if name not in names:
                     names.append(name)
         primary['來源網站'] = '/'.join(names)
-        primary['來源物件'] = [source for member in members for source in listing_sources(member)]
+        merged_sources = []
+        seen_sources = set()
+        for member in members:
+            for source in listing_sources(member):
+                identity = record_identity(source)
+                if identity in seen_sources:
+                    continue
+                seen_sources.add(identity)
+                merged_sources.append(source)
+        primary['來源物件'] = prune_source_records(merged_sources)
         primary['同戶判定'] = '高度可能同戶'
         primary['同戶比對理由'] = sorted({reason for evidence in pair_evidence for reason in evidence['reasons']})
         primary['重複刊登數'] = len(members)
@@ -333,9 +498,15 @@ def mark_pending_removal(rows):
     return rows
 
 
+def eligible_active_rows(rows):
+    """Keep rows whose known floor is at or above MIN_FLOOR; unknown floors stay."""
+    return [row for row in rows
+            if (floor_key(row.get('樓層')) or (MIN_FLOOR,))[0] >= MIN_FLOOR]
+
+
 def main():
     try:
-        if not SOURCE.exists():
+        if not _run_with_timeout(SOURCE.exists, 15, f'stat {SOURCE}'):
             raise SystemExit(f'Excel not found: {SOURCE}')
         try:
             workbook = _open_workbook_with_timeout(SOURCE, timeout=90)
@@ -343,9 +514,15 @@ def main():
             print(f"Error loading workbook: {e}", file=sys.stderr)
             sys.exit(4)
         source_rows = read_sheet(workbook['來源明細']) if '來源明細' in workbook.sheetnames else []
-        active_rows = attach_source_details(read_sheet(workbook['架上']), source_rows)
-        removed_rows = attach_source_details(read_sheet(workbook['已下架']), source_rows)
-        active, deduplication = deduplicate_active(active_rows)
+        active_rows = restore_verified_floors(read_sheet(workbook['架上']))
+        removed_rows = restore_verified_floors(read_sheet(workbook['已下架']))
+        # A confirmed low floor is outside this dashboard's existing remit,
+        # not an actual de-listing. Keep the workbook and history untouched.
+        eligible = eligible_active_rows(active_rows)
+        attach_source_details(eligible, source_rows, active=True)
+        attach_source_details(removed_rows, source_rows, active=False)
+        active, deduplication = deduplicate_active(eligible)
+        deduplication['below_floor_cutoff_count'] = len(active_rows) - len(eligible)
         active = mark_pending_removal(active)
         payload = {
             'generated_at': datetime.now().isoformat(),
@@ -379,9 +556,18 @@ def main():
         if DEST.exists() and DEST.read_text(encoding='utf-8') == serialized:
             print('dashboard data unchanged')
             return
-        tmp_dest = DEST.with_suffix('.json.tmp')
-        tmp_dest.write_text(serialized, encoding='utf-8')
-        os.replace(tmp_dest, DEST)
+        tmp_dest = DEST.with_name(f'.{DEST.name}.{os.getpid()}.tmp')
+        for attempt in range(3):
+            try:
+                tmp_dest.write_text(serialized, encoding='utf-8')
+                os.replace(tmp_dest, DEST)
+                break
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EBUSY, errno.ENOLCK) and attempt < 2:
+                    time.sleep(2 * (attempt + 1))
+                    continue
+                tmp_dest.unlink(missing_ok=True)
+                raise
         print(f"exported active={len(payload['active'])} removed={len(payload['removed'])} price_changes={len(payload['price_changes'])}")
     except Exception as e:
         print(f"Error during export: {e}", file=sys.stderr)
